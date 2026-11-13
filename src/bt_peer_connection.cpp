@@ -1660,7 +1660,11 @@ namespace {
 				p->supports_utp = true;
 				// #error make sure we make this a connection candidate
 				// in case it has too many failures for instance
-				t->connect_to_peer(p, true);
+
+				// ep is the NAT mapping the introducer sees, which is neither
+				// the peer's listen port nor trustworthy enough to store, so
+				// connect to it without touching the entry's port
+				t->connect_to_peer(p, ep, true);
 				// mark this connection to be in holepunch mode
 				// so that it will retry faster and stick to uTP while it's
 				// retrying
@@ -3464,6 +3468,13 @@ namespace {
 
 			t = associated_torrent().lock();
 
+			auto const sent_v2_hash = [&](torrent const& tor) {
+				return tor.info_hash().has_v2()
+					&& std::equal(recv_buffer.begin() + 8,
+						recv_buffer.begin() + 28,
+						tor.info_hash().get(protocol_version::V2).data());
+			};
+
 			// ok, now we have got enough of the handshake. Is this connection
 			// attached to a torrent?
 			if (!t)
@@ -3481,7 +3492,8 @@ namespace {
 				TORRENT_ASSERT(t);
 
 				// this must go after the connection is attached to a torrent because that is what
-				// adds the peer info for incoming connections
+				// adds the peer info for incoming connections. The peer's own
+				// handshake overrides whatever gossip claimed about v2 support
 				if (recv_buffer[7] & 0x10)
 				{
 					if (t->valid_metadata() && !t->info_hash().has_v2())
@@ -3492,6 +3504,10 @@ namespace {
 					}
 					peer_info_struct()->protocol_v2 = true;
 				}
+				else if (!sent_v2_hash(*t))
+				{
+					peer_info_struct()->protocol_v2 = false;
+				}
 			}
 			else
 			{
@@ -3499,9 +3515,7 @@ namespace {
 				// also check for all zero info hash in the torrent to make sure
 				// the client isn't attempting to use a protocol version the torrent
 				// doesn't support
-				if (std::equal(recv_buffer.begin() + 8, recv_buffer.begin() + 28
-					, t->info_hash().get(protocol_version::V2).data())
-					&& t->info_hash().has_v2())
+				if (sent_v2_hash(*t))
 				{
 					peer_info_struct()->protocol_v2 = true;
 				}
@@ -3514,6 +3528,12 @@ namespace {
 #endif
 					disconnect(errors::invalid_info_hash, operation_t::bittorrent, failure);
 					return;
+				}
+				else
+				{
+					// the peer answered with the v1 hash, so whatever gossip
+					// claimed about v2 support was wrong
+					peer_info_struct()->protocol_v2 = false;
 				}
 
 #ifndef TORRENT_DISABLE_LOGGING
